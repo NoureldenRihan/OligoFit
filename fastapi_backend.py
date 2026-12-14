@@ -1,5 +1,6 @@
 import os
 import json
+from typing import Optional
 import traceback
 from fastapi import FastAPI, HTTPException, BackgroundTasks, Header, Depends
 from fastapi.middleware.cors import CORSMiddleware
@@ -101,7 +102,8 @@ class PCADesignRequest(BaseModel):
     clamp_len: int = 3
     clamp_min: int = 1
     heterodimer_dg: float = -9.0
-    heterodimer_neighbors: int = 2
+    # None = complete within-fragment heterodimer screen (default); an integer N = restricted screen (oligos 2..N apart)
+    heterodimer_neighbors: Optional[int] = None
 
     misprime_len: int = 20
     misprime_tip: int = 8
@@ -183,7 +185,8 @@ class EvaluateCSVRequest(BaseModel):
     clamp_len: int = 3
     clamp_min: int = 1
     heterodimer_dg: float = -9.0
-    heterodimer_neighbors: int = 2
+    # the evaluator scores a pool with no fragment structure, so it keeps the restricted window; send null for a complete screen
+    heterodimer_neighbors: Optional[int] = 2
 
     misprime_len: int = 20
     misprime_tip: int = 8

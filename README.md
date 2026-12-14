@@ -132,7 +132,7 @@ design_oligos(sequence, overlap_tm_range=(58.0, 63.0), penalty_tm=30, penalty_gc
 |---|---|---|---|
 | `"custom"` (default) | `fragment_length_range` | `oligo_length_range` | `overlap_length_range` |
 | `"short_oligos"` | 400–500 bp | 40–60 bp | 15–25 bp |
-| `"long_oligos"` | 3000–4000 bp | 680–700 bp | 30–40 bp |
+| `"long_oligos"` | 3000–4000 bp | 680–700 bp | 18–28 bp |
 
 In `short_oligos` and `long_oligos` mode the preset ranges replace any values you pass for those three parameters; use `"custom"` to set your own.
 
@@ -142,7 +142,7 @@ In `short_oligos` and `long_oligos` mode the preset ranges replace any values yo
 
 | Method | What OligoFit does |
 |---|---|
-| `"gibson"` (default) | Adjacent fragments share a junction overlap. The overlap is raised to at least 40 bp, and, if `junction_tm_range` is left at its default, its Tm minimum is relaxed to 48 °C (Gibson runs isothermally at about 50 °C). |
+| `"gibson"` (default) | Adjacent fragments share a junction overlap. The overlap is raised to at least 40 bp, and, if `junction_tm_range` is left at its default, its Tm minimum is relaxed to 48 °C (Gibson runs isothermally at about 50 °C). There is **no upper junction Tm bound**: the maximum of `junction_tm_range` is ignored, so a hot junction is never flagged. |
 | `"stitching_pcr"` | Adjacent fragments share `junction_overlap_length` bp (default 25) for overlap-extension PCR. The overlap Tm is checked and flagged, not optimised. |
 | `"golden_gate"` | Fragment overlaps are set to 0 bp. The 4-bp sequence at each fragment boundary is used as the sticky end, and the enzyme cassette (`GCATAC` + recognition site + spacer) is added to the terminal oligos. |
 
@@ -197,7 +197,7 @@ Defaults shown; all are parameters. "Tolerance" is the buffer parameter listed i
 | Homodimer | ΔG ≤ −9.0 kcal/mol, tolerance 1.0 | ΔG < −9.0 (6) | kcal/mol below −9.0 | ΔG < −10.0 |
 | GC clamp | ≥ 1 G/C in the last 3 bases | fewer than 1 (5) | none (flat) | same as penalised |
 | Misprime | pre-tiling: 12-mer at the 3′ end; post-tiling: 20-bp 3′ probe, 8-bp exact tip, ≤ 2 mismatches in the other 12 bases | pre-tiling only: the 3′ 12-mer occurs elsewhere in the fragment, either strand (6) | number of hits − 1 | post-tiling probe matches another site on either strand, excluding the oligo's own site ±5 bp |
-| Heterodimer | pre-tiling: reverse-complement 12-mer; post-tiling: ΔG ≤ −9.0, tolerance 1.0, against the oligo two positions away (±1 skipped) | pre-tiling only: a reverse-complement 12-mer of the oligo occurs elsewhere in the fragment (8) | number of hits − 1 | post-tiling ΔG ≤ −10.0 kcal/mol |
+| Heterodimer | pre-tiling: reverse-complement 12-mer; post-tiling: ΔG ≤ −9.0, tolerance 1.0, every oligo against every other non-adjacent oligo of the same fragment (complete screen; ±1 skipped; set `heterodimer_neighbor_range=N` to restrict it to oligos 2..N positions apart) | pre-tiling only: a reverse-complement 12-mer of the oligo occurs elsewhere in the fragment (8) | number of hits − 1 | post-tiling ΔG ≤ −10.0 kcal/mol |
 | Body homopolymer / dinucleotide | same limits, on the non-overlap part of the oligo | any run in the body (3 each) | number of runs | `flag_body_homopolymer`, `flag_body_dinucleotide` |
 | Repeat proximity | repeats within ±5 bp of the overlap but not inside it | never | none | none (warning text only) |
 
@@ -212,6 +212,18 @@ Notes:
 ### What "flagged" means in the log
 
 The summary line **"Total with warnings"** counts the oligos whose `warnings` column is not `OK`. It includes repeat-proximity warnings and overlap-GC warnings inside the tolerance band, and it does **not** include the two body-repeat flags. The individual flag columns count exactly the conditions in the "Flag raised when" column.
+
+### Verifying the optimality guarantee
+
+`verification/verify_optimality.py` checks that the search returns the minimum of the objective it defines (Supplementary Note 2 of the paper). It re-implements the state machine independently of the shipped search, reuses only the per-oligo cost function, and runs three checks: (1) exhaustive depth-first enumeration of every complete tiling path of small fragments, whose minimum must equal the shipped search's cost (the path counts are also compared with the counts printed in the paper); (2) an independent forward-relaxation dynamic program, with no priority queue and no closed set, on full-size fragments; (3) random feasible complete paths, none of which may be cheaper than the search's answer.
+
+```bash
+python verification/verify_optimality.py                       # quick run (about 5 minutes), exit status 0 = all checks passed
+python verification/verify_optimality.py --full                # all ten enumeration cases of Supplementary Note 2 (slow: the 120 bp cases enumerate 14.8 million paths each)
+python verification/verify_optimality.py --sequence my.fasta   # checks 2 and 3 on the fragments OligoFit cuts your own sequence into
+```
+
+The enumeration sequences are generated from a seeded random number generator, so they are not the very sequences listed in the paper; the number of paths depends only on the fragment length and the allowed windows, and those counts are reproduced exactly. The checks establish that the implementation finds the minimum of its objective within fragment boundaries that are fixed before the search. They say nothing about the choice of objective, penalty weights, fragment boundaries or molecular behaviour.
 
 ---
 
@@ -237,7 +249,7 @@ result = evaluate_oligos_csv(oligos, main_sequence=open("target.fasta").read(),
 ```
 
 - Required columns are exactly `oligo_name`, `oligo_sequence` and `overlap_length` (the last oligo may leave it blank). `csv_input` may be a file path or a DataFrame.
-- **Rows must be in placement order** (ascending position along the target): the heterodimer check compares each oligo with the oligos two rows away.
+- **Rows must be in placement order** (ascending position along the target): by default the heterodimer check compares each oligo with the oligo two rows away. The evaluator treats the whole set as one pool (it has no fragment structure), so it keeps this restricted default; pass `heterodimer_neighbor_range=None` for a complete screen of every non-adjacent pair (the cost grows with the square of the number of oligos).
 - Each oligo is located on the target by exact match, on either strand (the first match is used). The overlap is the part shared with the next oligo, counted as the rightmost bases of the oligo's coverage in top-strand coordinates.
 - Because other tools do not split the sequence into fragments, the misprime and heterodimer checks run against the **whole target**.
 - Output: a table with one row per oligo (flags, warnings), a run log (`..._eval_log.txt`) and a summary including "Total with warnings". There is no penalty score, because that is OligoFit's internal search cost.
@@ -291,7 +303,7 @@ All parameters of `design_oligos()`. Defaults are read directly from the code.
 | `gc_clamp_min_gc` | `1` | Minimum G/C count required in the last gc_clamp_length bases. |
 | `heterodimer_dg_threshold` | `-9.0` | Flag oligo pairs with heterodimer dG <= this value (kcal/mol). ±1 neighbors skipped (intentional overlap partners). |
 | `heterodimer_dg_buffer` | `1.0` | Extra kcal/mol beyond heterodimer_dg_threshold that is tolerated before a heterodimer is flagged. |
-| `heterodimer_neighbor_range` | `2` | Neighbor range for heterodimer checks on each side (±1 always skipped). |
+| `heterodimer_neighbor_range` | `None` | `None` = complete screen: every non-adjacent pair of oligos within a fragment is checked (adjacent oligos, ±1, are the intended overlaps and are always skipped; oligos of different fragments are never compared). An integer N restricts the screen to oligos 2..N positions apart (`2` was the default of the first public version and checks only pairs exactly two apart). The complete screen grows with the square of the number of oligos in a fragment. |
 
 #### Misprime and heterodimer detection
 
@@ -333,7 +345,7 @@ All parameters of `design_oligos()`. Defaults are read directly from the code.
 | Parameter | Default | Description |
 |---|---|---|
 | `junction_overlap_length` | `25` | Shared overlap between consecutive fragments for stitching PCR (last N bp of frag N == first N bp of frag N+1). |
-| `junction_tm_range` | `(55.0, 68.0)` | Tm range for junction overlaps (wider than overlap_tm_range). |
+| `junction_tm_range` | `(55.0, 68.0)` | Tm range for junction overlaps (wider than overlap_tm_range). For `assembly_method="gibson"` only the minimum is used (relaxed to 48 °C at the default) and there is no upper bound. |
 | `outer_primer_length_range` | `(15, 35)` | Outer PCR primer length range. For each fragment end, the length whose Tm is closest to the middle of outer_primer_tm_range is chosen. |
 | `outer_primer_tm_range` | `(55.0, 68.0)` | Tm range for outer PCR primers. |
 

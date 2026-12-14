@@ -15,7 +15,7 @@ USAGE:
         mode     = "short_oligos",
     )
 
-    # Preset mode: long oligos (680-700bp oligos, 30-40bp overlaps, 3000-4000bp fragments)
+    # Preset mode: long oligos (680-700bp oligos, 18-28bp overlaps, 3000-4000bp fragments)
     df, frag_df, primers = design_oligos(
         sequence = "ATGC...",
         mode     = "long_oligos",
@@ -56,7 +56,7 @@ USAGE:
         
         # HETERODIMER DETECTION
         hetdimer_kmer_size          = 12,      # pre-tiling RC risk map seed size
-        heterodimer_neighbor_range  = 2,       # ±N neighbors checked (±1 always skipped)
+        heterodimer_neighbor_range  = None,    # None = all non-adjacent pairs within a fragment; N = only offsets 2..N
         
         # DP PENALTY BASE VALUES
         penalty_tm                  = 20,
@@ -86,7 +86,7 @@ USAGE:
         # ASSEMBLY METHOD
         assembly_method             = "gibson",          # 'stitching_pcr' | 'gibson' | 'golden_gate'
         #   stitching_pcr → fragments share junction_overlap_length bp for overlap-extension PCR
-        #   gibson        → junction_overlap ≥40 bp enforced and Tm min 48°C
+        #   gibson        → junction_overlap ≥40 bp enforced, Tm min 48°C and no upper junction Tm bound
         #   golden_gate   → Type IIS cassette outer primers and 4-bp overhang design
         # Golden Gate specific options
         goldengate_enzyme           = "BsaI",             # 'BsaI' | 'BsmBI' | 'BbsI' (enzymes auto-switch if internal sites found)
@@ -108,7 +108,7 @@ USAGE:
 PRESET MODES:
     "custom"       : (default) all parameters are user-controlled
     "short_oligos" : oligo 40-60bp, overlap 15-25bp, fragment 400-500bp
-    "long_oligos"  : oligo 680-700bp, overlap 30-40bp, fragment 3000-4000bp
+    "long_oligos"  : oligo 680-700bp, overlap 18-28bp, fragment 3000-4000bp
     Presets lock only structural ranges; all other params remain user-controllable.
 
 OUTPUTS:
@@ -201,7 +201,15 @@ DEFAULT_HOMODIMER_DG_THRESHOLD   = -9.0   # kcal/mol
 DEFAULT_GC_CLAMP_LENGTH          = 3     
 DEFAULT_GC_CLAMP_MIN_GC          = 1      
 DEFAULT_HETERODIMER_DG_THRESHOLD = -9.0   # kcal/mol
-DEFAULT_HETERODIMER_NEIGHBOR_RANGE = 2    # check ±N neighbors (skipping ±1)
+# Heterodimer screen after tiling (post-design). None = complete screen: every non-adjacent pair of oligos
+# within a fragment (a fragment is one PCA reaction). An integer N restricts it to oligos 2..N positions apart
+# (N = 2 was the default of the first public version and checks only pairs exactly two apart). Adjacent oligos
+# (+-1) are always skipped because they are the intended assembly overlaps; pairs in different fragments are
+# never compared. The complete screen grows with the square of the oligos per fragment.
+DEFAULT_HETERODIMER_NEIGHBOR_RANGE = None
+# evaluate_oligos_csv() scores a pool with no fragment structure (e.g. one design from another tool), so a
+# complete screen there would be quadratic in the whole pool; it keeps the restricted window unless asked.
+DEFAULT_EVALUATOR_HETERODIMER_NEIGHBOR_RANGE = 2
 DEFAULT_PENALTY_SEVERITY_MULTIPLIER = 1.0
 # How Penalty Severity is calculated for each check:
 #   Tm out of range    → degrees C outside the range 
@@ -246,10 +254,13 @@ PRESET_SHORT_OLIGOS = {
     "overlap_length_range":  (15, 25),
 }
 
+# The overlap range was 30-40 bp in the first public version. A 30-40 bp duplex melts above the 65 C upper bound
+# of overlap_tm_range at nearly any GC content, so almost no placement could satisfy the Tm window; it is now
+# 18-28 bp (see Supplementary Note 4 of the paper).
 PRESET_LONG_OLIGOS = {
     "fragment_length_range": (3000, 4000),
     "oligo_length_range":    (680, 700),
-    "overlap_length_range":  (30, 40),
+    "overlap_length_range":  (18, 28),
 }
 
 _PRESETS = {
@@ -919,7 +930,7 @@ def check_heterodimer(
 def check_heterodimers_all(
     records: List[dict],
     dg_threshold: float = DEFAULT_HETERODIMER_DG_THRESHOLD,
-    neighbor_range: int  = DEFAULT_HETERODIMER_NEIGHBOR_RANGE,
+    neighbor_range: Optional[int]  = DEFAULT_HETERODIMER_NEIGHBOR_RANGE,
     dg_buffer: float = DEFAULT_HETERODIMER_DG_BUFFER,
     mv_conc: float = DEFAULT_MV_CONC,
     dv_conc: float = DEFAULT_DV_CONC,
@@ -927,12 +938,17 @@ def check_heterodimers_all(
     dna_conc: float = DEFAULT_DNA_CONC,
 ) -> Tuple[List[bool], List[Optional[str]]]:
     """
-    Post-tiling Fragment-local heterodimer check for each oligo against ±neighbor_range non-adjacent neighbors (skipping ±1).
+    Post-tiling heterodimer check within each fragment (one fragment = one PCA reaction).
+
+    Adjacent oligos (±1) are never compared (they are the intended assembly overlaps) and oligos of different
+    fragments are never compared.
 
     Args:
-        records        : list of all oligo record dicts
+        records        : list of all oligo record dicts, in fragment order
         dg_threshold   : ΔG cutoff for flagging (kcal/mol)
-        neighbor_range : check up to ±N neighbors, skipping ±1
+        neighbor_range : None (default) = complete screen, every non-adjacent pair of oligos inside a fragment.
+                         An integer N = restricted screen, each oligo against the oligos 2..N positions away
+                         (N = 2 checks only pairs exactly two apart).
         dg_buffer      : buffer applied to threshold before flagging
         mv_conc / dv_conc / dntp_conc / dna_conc : reaction conditions (mM/nM)
 
@@ -942,6 +958,15 @@ def check_heterodimers_all(
     n        = len(records)
     seqs     = [str(r['oligo_sequence']).upper() for r in records]
     frag_ids = [r.get('fragment', 0) for r in records] # to skip cross-fragment checks
+
+    pair_cache: Optional[dict] = None
+    if neighbor_range is None:
+        # complete screen: the widest offset that can still fall inside one fragment is (oligos in the largest fragment) - 1
+        _per_frag: Dict[object, int] = {}
+        for _f in frag_ids:
+            _per_frag[_f] = _per_frag.get(_f, 0) + 1
+        neighbor_range = (max(_per_frag.values()) - 1) if _per_frag else 0
+        pair_cache = {}   # each unordered pair is evaluated once and its result shared by both oligos
 
     hetdimer_flags: List[bool]          = []
     hetdimer_warns: List[Optional[str]] = []
@@ -955,7 +980,13 @@ def check_heterodimers_all(
                     continue   # outside of list bounds
                 if frag_ids[i] != frag_ids[j]:
                     continue   # cross-fragment pair
-                warn = check_heterodimer(seqs[i], seqs[j], dg_threshold - dg_buffer, mv_conc=mv_conc, dv_conc=dv_conc, dntp_conc=dntp_conc, dna_conc=dna_conc)
+                if pair_cache is None:
+                    warn = check_heterodimer(seqs[i], seqs[j], dg_threshold - dg_buffer, mv_conc=mv_conc, dv_conc=dv_conc, dntp_conc=dntp_conc, dna_conc=dna_conc)
+                else:
+                    _key = (min(i, j), max(i, j))
+                    if _key not in pair_cache:
+                        pair_cache[_key] = check_heterodimer(seqs[_key[0]], seqs[_key[1]], dg_threshold - dg_buffer, mv_conc=mv_conc, dv_conc=dv_conc, dntp_conc=dntp_conc, dna_conc=dna_conc)
+                    warn = pair_cache[_key]
                 if warn:
                     neighbor_name = records[j].get('oligo_name', f'oligo_{j+1}')
                     hits.append(
@@ -1447,7 +1478,13 @@ def _design_fragment_table(
             sequence_consistent = (junc_seq.upper() == expected_in_next.upper())
 
             tm      = calc_tm(junc_seq, mv_conc, dv_conc, dntp_conc, dna_conc)
-            tm_ok   = (junction_tm_range[0] - tm_warning_buffer) <= tm <= (junction_tm_range[1] + tm_warning_buffer)
+            # Gibson has no upper Tm bound: T5 exonuclease chew-back plus isothermal annealing at 50 C works for
+            # any overlap that is not too cold, so a hotter junction is not a defect (the first public version
+            # flagged junctions above 68 C, which are the normal case for the mandatory 40 bp Gibson overlap).
+            # Only the lower bound applies; stitching PCR keeps both bounds.
+            _tm_low_ok  = tm >= (junction_tm_range[0] - tm_warning_buffer)
+            _tm_high_ok = (assembly_method == "gibson") or tm <= (junction_tm_range[1] + tm_warning_buffer)
+            tm_ok   = _tm_low_ok and _tm_high_ok
             gc_warn = check_overlap_gc(junc_seq, gc_range)
             hp_warn = check_homopolymer(junc_seq, max_homopolymer)
             dn_warn = check_dinucleotide_repeat(junc_seq, max_dinucleotide)
@@ -1467,10 +1504,8 @@ def _design_fragment_table(
 
             all_warnings = []
             if not tm_ok:
-                direction_word = ('BELOW minimum' if tm < (junction_tm_range[0] - tm_warning_buffer)
-                                  else 'ABOVE maximum')
-                bound = (junction_tm_range[0] if tm < (junction_tm_range[0] - tm_warning_buffer)
-                         else junction_tm_range[1])
+                direction_word = 'BELOW minimum' if not _tm_low_ok else 'ABOVE maximum'
+                bound = junction_tm_range[0] if not _tm_low_ok else junction_tm_range[1]
                 # Label the warning with the active assembly method context
                 _method_label = (
                     "Gibson Assembly annealing (50°C isothermal)"
@@ -2520,7 +2555,7 @@ def design_oligos(
     gc_clamp_min_gc:          int                        = DEFAULT_GC_CLAMP_MIN_GC,
     heterodimer_dg_threshold: float                      = DEFAULT_HETERODIMER_DG_THRESHOLD,
     heterodimer_dg_buffer:    float                      = DEFAULT_HETERODIMER_DG_BUFFER,
-    heterodimer_neighbor_range: int                      = DEFAULT_HETERODIMER_NEIGHBOR_RANGE,
+    heterodimer_neighbor_range: Optional[int]            = DEFAULT_HETERODIMER_NEIGHBOR_RANGE,
     # Misprime detection
     misprime_length:          int                        = DEFAULT_MISPRIME_LENGTH,
     misprime_tip_length:      int                        = DEFAULT_MISPRIME_TIP_LENGTH,
@@ -2585,7 +2620,7 @@ def design_oligos(
         Preset mode that controls structural parameter behaviour. One of:
           "custom"       : (default) all parameters are user-controlled.
           "short_oligos" : oligo 40–60 bp, overlap 15–25 bp, fragment 400–500 bp.
-          "long_oligos"  : oligo 680–700 bp, overlap 30–40 bp, fragment 3000–4000 bp.
+          "long_oligos"  : oligo 680–700 bp, overlap 18–28 bp, fragment 3000–4000 bp.
         Presets override only the three structural ranges (oligo length,
         overlap length, fragment length). All other params remain
         user-controllable or at their function-signature defaults.
@@ -2666,7 +2701,9 @@ def design_oligos(
         (last N bp of frag N == first N bp of frag N+1). Default: 25
 
     junction_tm_range : tuple (min_°C, max_°C)
-        Tm range for junction overlaps (wider than overlap_tm_range). Default: (55.0, 68.0)
+        Tm range for junction overlaps (wider than overlap_tm_range). Default: (55.0, 68.0).
+        For assembly_method="gibson" only the minimum is used (relaxed to 48°C at the default); there is no
+        upper bound, so a Gibson junction is never flagged for being too hot. Stitching PCR uses both bounds.
 
     homodimer_dg_threshold : float
         Flag oligos with homodimer dG <= this value (kcal/mol). Default: -9.0
@@ -2681,8 +2718,14 @@ def design_oligos(
         Flag oligo pairs with heterodimer dG <= this value (kcal/mol).
         ±1 neighbors skipped (intentional overlap partners). Default: -9.0
 
-    heterodimer_neighbor_range : int
-        Neighbor range for heterodimer checks on each side (±1 always skipped). Default: 2
+    heterodimer_neighbor_range : int or None
+        Heterodimer screen after tiling, applied inside each fragment (one fragment = one PCA reaction).
+        None (default) = complete screen: every non-adjacent pair of oligos in a fragment is checked.
+        An integer N = restricted screen: each oligo against the oligos 2..N positions away (the first public
+        version used N = 2, which checks only pairs exactly two apart; faster but it finds only a small share
+        of the interactions the complete screen finds). Adjacent oligos (±1) are always skipped. Pairs in
+        different fragments are never compared. The complete screen grows with the square of the number
+        of oligos per fragment.
 
     misprime_kmer_size : int
         k-mer seed length for the pre-tiling per-fragment misprime risk map. Default: 12
@@ -2764,7 +2807,8 @@ def design_oligos(
 
         "gibson"
             Gibson Assembly (50°C isothermal). Auto-enforces: (1) junction_overlap_length
-            raised to 40 bp minimum; (2) junction_tm_range minimum relaxed to 48°C.
+            raised to 40 bp minimum; (2) junction_tm_range minimum relaxed to 48°C;
+            (3) no upper junction Tm bound (the maximum of junction_tm_range is ignored).
 
         "golden_gate"
             Golden Gate (Type IIS enzymes, 4-bp sticky ends). Enzyme auto-switched if the
@@ -2905,7 +2949,8 @@ def design_oligos(
     _print(f"  misprime_max_mismatches   : {misprime_max_mismatches}")
     _print(f"  misprime_kmer_size        : {misprime_kmer_size}")
     _print(f"  hetdimer_kmer_size        : {hetdimer_kmer_size}")
-    _print(f"  heterodimer_neighbor_range: {heterodimer_neighbor_range}")
+    _print(f"  heterodimer_neighbor_range: "
+           f"{'None (complete screen: all non-adjacent pairs within a fragment)' if heterodimer_neighbor_range is None else heterodimer_neighbor_range}")
     _print("  -- DP penalty weights ----------------------------------------")
     _print(f"  penalty_tm                : {penalty_tm}")
     _print(f"  penalty_gc                : {penalty_gc}")
@@ -3095,11 +3140,18 @@ def design_oligos(
             )
             junction_overlap_length = GIBSON_MIN_JUNCTION_OVERLAP
 
-        # relax junction Tm minimum to 48°C (Gibson runs at 50°C, PCR default 58°C flags valid overlaps)
+        # relax junction Tm minimum to 48°C (Gibson runs at 50°C, PCR default 58°C flags valid overlaps).
+        # The upper bound is never applied for Gibson (see _design_fragment_table), whatever range is passed.
         if junction_tm_range == DEFAULT_JUNCTION_TM_RANGE:
             junction_tm_range = (GIBSON_MIN_JUNCTION_TM, junction_tm_range[1])
             _warnings.warn(
-                f"Gibson Assembly: junction Tm minimum relaxed from {DEFAULT_JUNCTION_TM_RANGE[0]}°C to {GIBSON_MIN_JUNCTION_TM}°C (Gibson runs at 50°C, PCR default is too strict)",
+                f"Gibson Assembly: junction Tm minimum relaxed from {DEFAULT_JUNCTION_TM_RANGE[0]}°C to {GIBSON_MIN_JUNCTION_TM}°C (Gibson runs at 50°C, PCR default is too strict). No upper junction Tm bound is applied for Gibson",
+                UserWarning,
+                stacklevel=2,
+            )
+        elif junction_tm_range[1] != DEFAULT_JUNCTION_TM_RANGE[1]:
+            _warnings.warn(
+                f"Gibson Assembly: the maximum of junction_tm_range ({junction_tm_range[1]}°C) is ignored, Gibson has no upper junction Tm bound",
                 UserWarning,
                 stacklevel=2,
             )
@@ -3152,7 +3204,7 @@ def design_oligos(
         _print(f"  Junction overlap      : {junction_overlap_length} bp  "
               f"(Gibson min: {GIBSON_MIN_JUNCTION_OVERLAP} bp)")
         _print(f"  Junction Tm min       : {junction_tm_range[0]}°C  "
-              f"(Gibson isothermal reaction: 50°C)")
+              f"(Gibson isothermal reaction: 50°C; no upper bound)")
     _print("=" * 60)
 
     # --- Sequence complexity assessment (runs before any tiling) ---
@@ -3412,7 +3464,10 @@ def design_oligos(
                                else existing + '; ' + misprime_warns[i])
 
     # Step 2c: Heterodimer check
-    _print(f"      Running heterodimer check (±{heterodimer_neighbor_range} neighbors) …")
+    if heterodimer_neighbor_range is None:
+        _print("      Running heterodimer check (complete screen: every non-adjacent pair within each fragment) …")
+    else:
+        _print(f"      Running heterodimer check (restricted: oligos 2..{heterodimer_neighbor_range} positions apart) …")
     hetdimer_flags, hetdimer_warns = check_heterodimers_all(
         records=all_records,
         dg_threshold=heterodimer_dg_threshold,
@@ -3744,7 +3799,9 @@ def evaluate_oligos_csv(
     gc_clamp_min_gc:            int                 = DEFAULT_GC_CLAMP_MIN_GC,
     heterodimer_dg_threshold:   float               = DEFAULT_HETERODIMER_DG_THRESHOLD,
     heterodimer_dg_buffer:      float               = DEFAULT_HETERODIMER_DG_BUFFER,
-    heterodimer_neighbor_range: int                 = DEFAULT_HETERODIMER_NEIGHBOR_RANGE,
+    # The evaluator treats the whole pool as one reaction (it has no fragment structure), so it keeps the restricted
+    # window by default; pass None for a complete screen of every non-adjacent pair (quadratic in the pool size).
+    heterodimer_neighbor_range: Optional[int]       = DEFAULT_EVALUATOR_HETERODIMER_NEIGHBOR_RANGE,
     misprime_length:            int                 = DEFAULT_MISPRIME_LENGTH,
     misprime_tip_length:        int                 = DEFAULT_MISPRIME_TIP_LENGTH,
     misprime_max_mismatches:    int                 = DEFAULT_MISPRIME_MAX_MISMATCHES,
@@ -3883,7 +3940,8 @@ def evaluate_oligos_csv(
     _print(f"  gc_clamp_min_gc           : {gc_clamp_min_gc}")
     _print(f"  heterodimer_dg_threshold  : {heterodimer_dg_threshold} kcal/mol")
     _print(f"  heterodimer_dg_buffer     : {heterodimer_dg_buffer} kcal/mol")
-    _print(f"  heterodimer_neighbor_range: {heterodimer_neighbor_range}")
+    _print(f"  heterodimer_neighbor_range: "
+           f"{'None (complete screen of the whole pool)' if heterodimer_neighbor_range is None else heterodimer_neighbor_range}")
     _print(f"  misprime_length           : {misprime_length}")
     _print(f"  misprime_tip_length       : {misprime_tip_length}")
     _print(f"  misprime_max_mismatches   : {misprime_max_mismatches}")
